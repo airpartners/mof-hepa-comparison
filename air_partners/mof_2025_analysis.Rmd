@@ -1,0 +1,485 @@
+# Mothers Out Front 2025 Pilots
+
+## Imports
+```{r}
+library(tidyverse)
+library(readxl)
+```
+
+## Load data
+```{r}
+# Run this to manually choose the file, called "MOF_HEPA_City.rds"
+file_data = file.choose()
+mof_data = readRDS(file_data)
+```
+
+```{r}
+# Select relevant columns and drop NAs
+mof_data_cleaned <- mof_data %>% 
+  select(timestamp_local, pm1, pm10, pm25, sensor_id) %>%
+  drop_na()
+```
+
+## Load documentation
+```{r}
+# Run this to manually choose the file, called "mof_documentation.xlsx"
+file_doc = file.choose()
+mof_doc = read_excel(file_doc)
+```
+
+```{r}
+# Stretch columns for nofilter, medify, and crbox
+mof_doc_cleaned = mof_doc %>%
+  pivot_longer(start_nofilter:end_crbox, 
+               names_to = c(".value", "case"), 
+               names_sep = "_")
+```
+
+## Match location, case, environment to data
+Sensor IDs are matched, and then the timestamp filtered between the start and end time from the documentation. The dataframe is reshaped and a column created for PM size
+```{r}
+pm_mapping <- data.frame(type_name = c("pm1", "pm25", "pm10"), size = c(1, 2.5, 10))
+```
+
+```{r}
+# Adds the case, environment, location, classroom from documentation to the sensor data
+all_data <- inner_join(mof_data_cleaned, mof_doc_cleaned, 
+           by = join_by(sensor_id == sensor_sn, between(timestamp_local, start, end))) %>%
+  select(timestamp_local, pm1, pm25, pm10, classroom, env, location, case) %>%
+  pivot_longer(cols = c(pm1, pm25, pm10), names_to = "pm_type", values_to = "conc") %>%
+  left_join(pm_mapping, join_by(pm_type == type_name)) %>%
+  drop_na()
+```
+
+## Indoor-outdoor ratio
+```{r}
+# Calculate 10-minute averages of concentration
+rounded_data <- all_data %>%
+  mutate(timestamp_round10 = round_date(timestamp_local, "10 minutes")) %>%
+  group_by(timestamp_round10, env, location, classroom, case, size) %>%
+  summarize(conc = mean(conc)) %>%
+  ungroup()
+```
+
+```{r}
+# Umana Elementary has one outdoor purifier per classroom
+classroom_wise_data <- rounded_data %>% filter(location == "Umana Elementary")
+
+# Join indoor and outdoor data by classroom
+classroom_wise_reshaped <- classroom_wise_data %>%
+  filter(env == "In") %>%
+  inner_join(classroom_wise_data %>% filter(env == "Out"),
+             join_by(timestamp_round10, location, classroom, case, size),
+             suffix = c("_in", "_out"))
+```
+
+```{r}
+# The other two schools have one outdoor purifier for the whole school
+location_wise_data <- rounded_data %>% 
+  filter(location %in% c("East Boston High School", "EEC/McKay School"))
+
+# Join indoor and outdoor data across the whole school
+location_wise_reshaped <- location_wise_data %>%
+  filter(env == "In") %>%
+  inner_join(location_wise_data %>% filter(env == "Out"),
+             join_by(timestamp_round10, location, case, size),
+             suffix = c("_in", "_out")) %>%
+  select(-classroom_out) %>%
+  rename(classroom = classroom_in)
+```
+
+```{r}
+# Compute indoor-outdoor ratios for all the schools
+ratio_data <- rbind(classroom_wise_reshaped, location_wise_reshaped) %>%
+  mutate(conc_ratio = conc_in/conc_out) %>%
+  select(-contains(c("_in", "_out"))) %>%
+  rename(conc = conc_ratio) %>%
+  mutate(env = "Ratio")
+```
+
+## Helpers
+Simple helpers to ease plotting
+```{r}
+# Map names to required formats
+name_map <- c(
+  "In" = "Indoor Concentration",
+  "Ratio" = "Indoor/Outdoor Ratio", 
+  "EEC/McKay School" = "eec-mckay",
+  "East Boston High School" = "east-boston-high",
+  "Umana Elementary" = "umana-elementary",
+  "Overall" = "all",
+  "cr" = "CR Box",
+  "medify" = "Medify")
+```
+
+```{r}
+# Format and organize purifier states
+format_data <- function(input_data) {
+  formatted_data <- input_data %>%
+    mutate(case_formatted = factor(case,
+                                  levels = c("nofilter", "crbox", "medify"),
+                                  labels = c("No Filter", "CR", "Medify")))
+  return(formatted_data)
+}
+```
+
+```{r}
+# Calculate a single percentage reduction
+perc_redu <- function(purifier, control) {
+  val <- 100 * (control - purifier)/control
+  return (paste0(signif(val, digits = 3), "%"))
+}
+
+```
+
+```{r}
+# Ger percentage reductions across the data
+get_reductions <- function(input_data) {
+    input_data %>%
+      pivot_wider(names_from = case, values_from = mean_conc) %>%
+      mutate(cr_redu = perc_redu(crbox, nofilter),
+             medify_redu = perc_redu(medify, nofilter))
+}
+```
+
+```{r}
+# Format Y label depending on whether calculation is ratio or not
+create_y_label <- function(pm_size, environ) {
+  y_label = bquote(PM[.(pm_size)] ~ "Conc." ~ "(" * mu * "g" / m^3 * ")")
+    if (environ == "Ratio"){
+      y_label <- bquote(PM[.(pm_size)] ~ "I/O Ratio")
+    }
+  
+  return(y_label)
+}
+```
+
+
+```{r}
+# Calculate the value of the tip of the boxplot whisker
+whisker_point <- function(vals) {
+  return (quantile(vals, 0.75) + 1.5*(quantile(vals, 0.75) - quantile(vals, 0.25)))
+}
+```
+
+```{r}
+# Retrieve height of a label to plot the percentage reductions
+get_label_height <- function(input_data, reference_case){
+  input_data %>%
+    group_by(case) %>%
+    summarize(top_whisker = 0.5 + whisker_point(conc)) %>%
+    filter(case == reference_case) %>%
+    select(top_whisker) %>%
+    as.numeric()
+}
+```
+
+
+```{r}
+# Plot a boxplot annotated with percentage reduction in the mean
+plot_box_with_redu <- function(input_data, pm_size, environ, place) {
+  filtered_data <- input_data %>% filter(size == pm_size, env == environ)
+  
+  # Calculate percentage reductions
+  reductions <- filtered_data %>% 
+    group_by(case) %>%
+    summarize(mean_conc = mean(conc)) %>% 
+    get_reductions()
+  
+  # Get height of annotation for means
+  label_height <- filtered_data %>% get_label_height(reference_case = "medify")
+  
+  # Y axis label
+  y_label <- create_y_label(pm_size, environ)
+    
+  # Create box and whisker plot
+  custom_boxplot <- filtered_data %>%
+    format_data() %>%
+    ggplot(aes(x = case_formatted, y = conc)) +
+      geom_boxplot(outliers = FALSE) +
+      labs(
+        x = "Purifier Type",
+        y = y_label, 
+        title = paste("Comparing Reduction in", name_map[environ], "from Purifiers -", place)) +
+      annotate("text", x = 2.5, y = label_height, label = "(Mean Reduction)") +
+      annotate("text", x = 2, y = label_height, label = reductions$cr_redu) +
+      annotate("text", x = 3, y = label_height, label = reductions$medify_redu) +
+      theme_bw()
+    
+    ggsave(
+      paste0("plots/boxplot-pm", pm_size, "-", environ, "-", name_map[place], ".png"), 
+      custom_boxplot, width = 8, height = 5)
+}
+```
+
+## Boxplots
+```{r}
+# Plot Overall boxplots for indoor and I/O
+for (size in c(1, 2.5, 10)) {
+  all_data %>%
+    plot_box_with_redu(pm_size = size, environ = "In", place = "Overall")
+  
+  ratio_data %>%
+    plot_box_with_redu(pm_size = size, environ = "Ratio", place = "Overall")
+}
+```
+
+
+```{r}
+# Get list of schools
+schools <- all_data %>% count(location)
+
+# Plot per-school boxplots for indoor and I/O
+for(school in schools$location){
+  for(size in c(1, 2.5, 10)){
+    all_data %>%
+      filter(location == school) %>%
+      plot_box_with_redu(pm_size = size, environ = "In", place = school)
+    
+    
+    ratio_data %>%
+      filter(location == school) %>%
+      plot_box_with_redu(pm_size = size, environ = "Ratio", place = school)
+  }
+}
+```
+
+## Heatmaps
+```{r}
+# Helper to get percentage reductions for heatmap
+get_heatmap_reductions <- function(input_data, environ) {
+  input_data %>% 
+    filter(env == environ) %>% 
+    group_by(size, case, location) %>%
+    summarize(mean_conc = mean(conc)) %>%
+    get_reductions() %>% 
+    select(-crbox, -medify, -nofilter) %>% 
+    pivot_longer(
+      cols = c(cr_redu, medify_redu), 
+      names_to = "filter_type", 
+      values_to = "perc_reductions", 
+      names_pattern = "(.*)_redu") %>%
+    mutate(perc_redu_num = as.numeric(gsub("%", "", perc_reductions)),
+           size_discrete = as.factor(size))
+}
+```
+
+```{r}
+# Helper to plot percentage reductions on heatmap
+plot_heatmap <- function(input_data, environ) {
+  custom_heatmap <- input_data %>%
+    get_heatmap_reductions(environ) %>%
+    ggplot(aes(x = size_discrete, y = location)) +
+      geom_tile(aes(fill = perc_redu_num)) +
+      geom_text(aes(label = perc_reductions)) +
+      scale_x_discrete(labels = c("1" = bquote(PM[1]),
+                                  "2.5" = bquote(PM[2.5]),
+                                  "10" = bquote(PM[10]))) +
+    
+      scale_fill_gradient2(low = "red", mid = "white", high = "#A6D96AFF", 
+                           midpoint = 0, name = "Percentage Reduction in Mean") +
+      
+      facet_wrap(~filter_type, ncol = 2, labeller = as_labeller(name_map)) +
+      labs(x = "Particle Type", y = "School",
+           title = paste("Reductions in", name_map[environ], "between Purifiers")) +
+      theme_bw()
+  
+  ggsave(
+      paste0("plots/heatmap-", environ, ".png"), 
+      custom_heatmap, width = 8, height = 5)
+}
+```
+
+
+```{r}
+# Plot heatmaps
+all_data %>%
+    plot_heatmap(environ = "In")
+
+ratio_data %>%
+  plot_heatmap(environ = "Ratio")
+```
+
+## Stats table
+```{r}
+indoor_stats <- all_data %>%
+  filter(env == "In") %>%
+  group_by(location, case, size) %>%
+  summarize(mean = mean(conc), sd = sd(conc))
+
+ratio_stats <- ratio_data %>%
+  group_by(location, case, size) %>%
+  summarize(mean = mean(conc), sd = sd(conc))
+```
+```{r}
+# Export stats tables
+write_csv(indoor_stats, "tables/indoor_stats.csv")
+write_csv(ratio_stats, "tables/ratio_stats.csv")
+```
+
+
+## Time series
+```{r}
+plot_data <- all_data %>% filter(env == "In")
+```
+
+
+```{r}
+# Retrieve x-coordinates for the vertical dotted lines for time series
+vert_lines <- mof_doc_cleaned %>%
+  filter(env == "In") %>%
+  select(location, case, start, end) %>%
+  distinct() %>%
+  format_data() %>%
+  pivot_longer(cols = start:end, 
+                 names_to = "trans_type", values_to = "trans_date") %>%
+  mutate(line_label = paste(case_formatted, trans_type, sep = "\n"))
+
+# Compute heights of labels based on max value
+label_heights <- all_data %>% 
+  filter(env == "In") %>%
+  group_by(location, size) %>%
+  summarize(height = max(conc) * 0.9, washout = max(conc) * 0.5)
+  
+```
+
+```{r}
+# Define the washout periods for Umana Elementary and EEC/McKay
+regular_periods <- vert_lines %>%
+  filter((case == "medify" & trans_type == "end") | (case == "crbox" & trans_type == "start"), 
+         location != "East Boston High School") %>%
+  select(trans_date, case, location) %>%
+  pivot_wider(values_from = trans_date, names_from = case) %>%
+  rename(start_washout = medify, end_washout = crbox) %>%
+  select(location, start_washout, end_washout)
+  
+# Define washout period for East Boston High School
+east_boston_period <- vert_lines %>%
+  filter((case == "nofilter" & trans_type == "end") | (case == "crbox" & trans_type == "start"), 
+         location == "East Boston High School") %>%
+  select(trans_date, case, location) %>%
+  pivot_wider(values_from = trans_date, names_from = case) %>%
+  rename(start_washout = nofilter, end_washout = crbox) %>%
+  select(location, start_washout, end_washout)
+
+washout_periods <- rbind(regular_periods, east_boston_period)
+```
+
+
+```{r}
+# Helper function for vertical dotted line geom
+period_lines <- function(periods) {
+  geom_vline(mapping = aes(xintercept = trans_date), 
+             data = periods, 
+             linetype = "dotted")
+}
+```
+
+```{r}
+# Helper function for labels for start of time period (right side of line)
+start_labels <- function(periods, heights) {
+  geom_text(mapping = aes(x = trans_date, label = line_label), 
+            data = periods %>% filter(trans_type == "start"), 
+            linetype = "dotted",
+            y = heights$height,
+            hjust = -0.1,
+            size = 3)
+  
+}
+```
+
+```{r}
+# Helper function for labels for end of time period (left side of line)
+end_labels <- function(periods, heights) {
+  geom_text(mapping = aes(x = trans_date, label = line_label), 
+            data = periods %>% filter(trans_type == "end"), 
+            linetype = "dotted",
+            y = heights$height,
+            hjust = 1.1,
+            size = 3)
+  
+}
+```
+
+```{r}
+# Helper function for washout period highlight
+washout <- function(cutoffs) {
+  annotate("rect",
+            xmin = cutoffs$start_washout, 
+            xmax = cutoffs$end_washout,
+            ymin = -Inf,
+            ymax = Inf,
+            alpha = 0.2)
+}
+```
+
+```{r}
+# Helper function for washout period labels
+washout_label <- function(cutoffs, height) {
+  annotate("text",
+            x = mean(c(cutoffs$start_washout, cutoffs$end_washout)),
+            y = height$washout,
+            label = "Washout\nPeriod")
+  
+}
+```
+
+
+
+```{r}
+# Get list of schools
+schools <- all_data %>% count(location)
+
+# Plot per-school time-series with annotations for indoor
+for(loc in schools$location){
+  for(particle in c(1, 2.5, 10)){
+    
+    line_data <- plot_data %>% filter(location == loc, size == particle)
+    vert_data <- vert_lines %>% filter(location == loc)
+    washout_data <- washout_periods %>% filter(location == loc)
+    height_data <- label_heights %>% filter(location == loc, size == particle)
+    
+    y_label <- create_y_label(particle, "In")
+    
+    time_series <- ggplot() +
+      geom_line(aes(x = timestamp_local, y = conc, group = case), data = line_data) +
+      period_lines(vert_data) +
+      start_labels(vert_data, height_data) +
+      end_labels(vert_data, height_data) +
+      washout(washout_data) +
+      washout_label(washout_data, height_data) +
+      labs(x = "Date", y = y_label, title = bquote("Indoor" ~ PM[.(particle)] ~ "in" ~ .(loc))) +
+      theme_bw()
+    
+    ggsave(
+      paste0("plots/timeseries-pm", particle, "-", name_map[loc], ".png"), 
+      time_series, width = 8, height = 5)
+  }
+}
+```
+
+```{r}
+# Get list of schools
+schools <- all_data %>% count(location)
+
+# Plot per-school time series without annotations (bare) for indoor
+for(loc in schools$location){
+  for(particle in c(1, 2.5, 10)){
+    
+    line_data <- plot_data %>% filter(location == loc, size == particle)
+    
+    # Y axis label
+    y_label <- create_y_label(particle, "In")
+    
+    time_series <- ggplot() +
+      geom_line(aes(x = timestamp_local, y = conc, group = case), data = line_data) +
+      labs(x = "Date", y = y_label, title = bquote("Indoor" ~ PM[.(particle)] ~ "in" ~ .(loc))) +
+      theme_bw()
+    
+    ggsave(
+      paste0("plots/bare-timeseries-pm", particle, "-", name_map[loc], ".png"), 
+      time_series, width = 8, height = 5)
+  }
+}
+```
+
